@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { localRequest } from './localServer';
 import { createApp } from '../src/app';
 import { query } from '../src/db/client';
@@ -32,6 +32,15 @@ function tokenFor(roll: string): string {
 }
 
 describe('Event RSVP capacity handling', () => {
+  // Keep the December 1 event upcoming and the explicit August event past,
+  // while leaving the HTTP server and database timers on the real clock.
+  beforeEach(() => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-30T12:00:00Z'));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('allows RSVP while under capacity and reports the updated count', async () => {
     const eventId = await createEvent(2);
     await registerStudent('23CAP01');

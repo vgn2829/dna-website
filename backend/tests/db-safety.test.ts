@@ -12,13 +12,15 @@ const REMOTE = 'postgresql://user:pw@db.example-hosted.com:6543/postgres';
 const LOCAL_DEV = 'postgresql://localhost:5432/dna_club';
 
 describe('test database target', () => {
-  it('is connected to the dna_club_test database', async () => {
+  const expectedTarget = assertTestDatabaseTarget(process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL);
+
+  it('is connected to the configured disposable test database', async () => {
     const rows = await query<{ db: string }>('SELECT current_database() AS db');
-    expect(rows[0].db).toBe('dna_club_test');
+    expect(rows[0].db).toBe(expectedTarget.database);
   });
 
   it('built its pool AFTER tests/env.ts chose the test database', () => {
-    expect(poolTarget).toMatchObject({ database: 'dna_club_test', isLocal: true });
+    expect(poolTarget).toEqual(expectedTarget);
   });
 
   it('accepts a local *_test database and rejects anything else', () => {
