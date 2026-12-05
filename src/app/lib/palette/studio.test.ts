@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { okDistance } from "./contrast";
+import { deriveVisualPalette } from "./engine";
 import { createEditor } from "./editor";
-import { createMood, createUndoable, DIALOG_SELECTOR, HISTORY_LIMIT, INTERACTIVE_SELECTOR, paletteShortcut, SHORTCUT_SCOPE, TEXT_EDITING_SELECTOR, parseMood, serializeMood, undoableReducer, type UndoableAction, type UndoableStudio } from "./studio";
+import { createMood, createUndoable, distinctMoodVariation, DIALOG_SELECTOR, HISTORY_LIMIT, INTERACTIVE_SELECTOR, paletteShortcut, SHORTCUT_SCOPE, TEXT_EDITING_SELECTOR, parseMood, serializeMood, undoableReducer, type UndoableAction, type UndoableStudio } from "./studio";
 
 const start = () => createUndoable({ editor: createEditor(), mood: createMood() });
 const apply = (s: UndoableStudio, action: UndoableAction) => undoableReducer(s, action);
@@ -111,4 +113,18 @@ describe("keyboard shortcuts", () => {
     expect(TEXT_EDITING_SELECTOR).toContain("textarea");
     expect(DIALOG_SELECTOR).toContain('[aria-modal="true"]');
   });
+});
+
+it("selects a reproducible regeneration with meaningful movement and exact locks", () => {
+  const seed = "#6366F1", harmony = "triadic";
+  const mood = { ...createMood(), locks: { 1: "#ABCDEF" } };
+  const before = deriveVisualPalette(seed, harmony, mood.mode, mood.variation, mood.locks);
+  const next = distinctMoodVariation(seed, harmony, mood, mood.variation);
+  expect(next).not.toBe(mood.variation);
+  expect(distinctMoodVariation(seed, harmony, mood, mood.variation)).toBe(next);
+  const after = deriveVisualPalette(seed, harmony, mood.mode, next, mood.locks);
+  expect(after[0].hex).toBe(seed);
+  expect(after[1].hex).toBe("#ABCDEF");
+  expect(after.filter(({ index, hex }) => okDistance(hex, before[index].hex) >= .035)).toHaveLength(3);
+  expect(parseMood(serializeMood({ ...mood, variation: next })).variation).toBe(next);
 });

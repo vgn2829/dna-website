@@ -157,34 +157,82 @@ function fitVividTone(L: number, C: number, H: number, window = .15) {
   }
   return best;
 }
+const hueDistance = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 180);
+
+/** Measure the palette together, including tonal order and accent dominance. */
+function rankCreativeCandidate(swatches: OKLCH[], mode: string) {
+  const [lead, support, shade, accent, paper] = swatches;
+  if (mode === 'poster') {
+    return Math.min(support.L - lead.L, lead.L - shade.L) + .3 * Math.min(lead.C, support.C, shade.C);
+  }
+  if (mode === 'cyberpunk') {
+    return shade.C - Math.max(accent.C, paper.C) + .2 * Math.min(shade.L, accent.L, paper.L);
+  }
+  const separation = hueDistance(support.H, accent.H) / 180 * Math.min(support.C, accent.C);
+  const coverage = paper.L - shade.L;
+  return coverage + (mode === 'exploratory' ? 2 * separation : separation);
+}
+
 /**
- * Five-swatch creative palette. Each variation moves tones and chroma inside the
- * mode's personality while named harmonies keep their exact hue angles.
- * `locked` (keyed by swatch index) is returned byte-identical. Random draws are
- * made for every slot, locked or not, so locking one swatch never shifts others.
+ * Generate and rank reproducible candidates within the selected harmony.
+ * Neutral seed slots and locked values retain their existing semantics.
  */
 export function deriveVisualPalette(seedHex: string, harmonyKey = 'complementary', paletteMode = 'visual', randomSeed = seedHex, locked: Record<string, string> = {}): CreativeSwatch[] {
-  const seed = rgbToOKLCH(hexToRgb(seedHex)), harmony = Object.prototype.hasOwnProperty.call(HARMONY_MODES, harmonyKey) ? HARMONY_MODES[harmonyKey] : null; if (!harmony) throw new Error('Unknown harmony');
+  const seed = hexToOKLCH(seedHex);
+  const harmony = Object.prototype.hasOwnProperty.call(HARMONY_MODES, harmonyKey) ? HARMONY_MODES[harmonyKey] : null;
+  if (!harmony) throw new Error('Unknown harmony');
   for (const value of Object.values(locked)) hexToRgb(value);
-  const profile = Object.prototype.hasOwnProperty.call(CREATIVE_MODES, paletteMode) ? CREATIVE_MODES[paletteMode] : CREATIVE_MODES.visual;
+  const mode = Object.prototype.hasOwnProperty.call(CREATIVE_MODES, paletteMode) ? paletteMode : 'visual';
+  const profile = CREATIVE_MODES[mode];
   const random = seededRandom(randomSeed), achromatic = seed.C < ACHROMATIC_CHROMA;
-  // Grey seeds: seed-representing swatches stay neutral; chromatic slots use a variation-chosen hue.
   const baseH = achromatic ? random() * 360 : seed.H, hues = harmony.getHues(baseH);
   const offsets = profile.relaxed ? [(random() - .5) * 60, (random() - .5) * 60] : [0, 0];
   const baseC = Math.min(.24, Math.max(achromatic ? .12 : seed.C, profile.floor));
   const slotHue = { seed: baseH, secondary: hues.secondary + offsets[0], accent: hues.accent + offsets[1] };
-  return profile.tones.map((tone, index) => {
-    const L = clamp(tone + (random() - .5) * 2 * profile.jitter, .04, .985), chromaScale = .85 + random() * .3;
-    const name = profile.roles[index];
-    if (validHex(locked[index])) return { index, hex: locked[index].toUpperCase(), name };
-    if (index === 0 && profile.anchorIsSeed) return { index, hex: seedHex.toUpperCase(), name };
-    // A grey seed has no hue: muted swatches that represent the seed (seed hue slot,
-    // profile chroma < .5 — e.g. Visual Shade/Paper, Luxury Depth) stay neutral.
-    // Vivid seed slots (Poster Lead, Cyberpunk Neon) keep a variation-chosen hue.
-    const neutralSeedSlot = achromatic && profile.hueSlots[index] === 'seed' && profile.chroma[index] < .5;
-    const C = neutralSeedSlot ? 0 : baseC * profile.chroma[index] * chromaScale, H = slotHue[profile.hueSlots[index]];
-    return { index, hex: oklchToHex({ L: profile.chroma[index] >= .5 ? fitVividTone(L, C, H) : L, C, H }), name };
+  const targets = profile.tones.map((tone, index) => {
+    const L = clamp(tone + (random() - .5) * 2 * profile.jitter, .04, .985);
+    const chromaScale = .85 + random() * .3;
+    const slot = profile.hueSlots[index];
+    const neutral = achromatic && slot === 'seed' && profile.chroma[index] < .5;
+    return { L, C: neutral ? 0 : baseC * profile.chroma[index] * chromaScale, H: slotHue[slot] };
   });
+  const render = ({ L, C, H }: OKLCH, index: number) => {
+    if (index === 0 && profile.anchorIsSeed) return seedHex.toUpperCase();
+    return oklchToHex({ L: profile.chroma[index] >= .5 ? fitVividTone(L, C, H) : L, C, H });
+  };
+  let winner = targets.map(render);
+  // Keep the established Minimal and Luxury renderings byte-for-byte.
+  if (mode !== 'minimal' && mode !== 'luxury') {
+    let best = rankCreativeCandidate(winner.map(hexToOKLCH), mode);
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const candidate = targets.map((target, index) => {
+        const slot = profile.hueSlots[index];
+        const exploreHue = profile.relaxed && slot !== 'seed';
+        const H = exploreHue ? hues[slot] + (random() - .5) * 60 : target.H;
+        const L = clamp(target.L + (random() - .5) * profile.jitter + (seed.L - .5) * .018, .04, .985);
+        const chromaScale = .90 + random() * .20;
+        const accentScale = mode === 'cyberpunk' ? (index === 2 ? 1.15 : index > 2 ? .80 : 1) : 1;
+        const C = target.C * chromaScale * accentScale;
+        return render({ L, C, H }, index);
+      });
+      const colours = candidate.map(hexToOKLCH);
+      const fits = colours.every(({ L, C, H }, index) => {
+        if (!profile.relaxed && C >= .04 && hueDistance(H, targets[index].H) >= 3) return false;
+        if (mode === 'poster') return index < 3 ? C > .08 : index === 3 ? L < .25 : L > .88;
+        if (mode === 'cyberpunk') return index < 2 ? L < .25 : C > .1 && L > .55;
+        return index === 2 ? L < .35 : index === 4 ? L > .85 : true;
+      });
+      if (!fits) continue;
+      const rank = rankCreativeCandidate(colours, mode);
+      if (rank > best) {
+        winner = candidate;
+        best = rank;
+      }
+    }
+  }
+  return profile.roles.map((name, index) => ({
+    index, name, hex: locked[index]?.toUpperCase() ?? winner[index],
+  }));
 }
 /** A pleasant, reproducible random seed (mid lightness, moderate chroma). */
 export function randomSeedColour(variation: string) {

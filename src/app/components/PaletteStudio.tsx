@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useMemo, useReducer, useRef, useId, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Check, Copy, Crosshair, Dices, Download, Lock, LockOpen, Pipette, Redo2, Undo2 } from "lucide-react";
+import { api } from "../lib/api";
 import { loadEditor, persistEditor, serializeEditor } from "../lib/palette/persistence";
 import { paletteCSS, type Editor, type EditorAction, type Theme } from "../lib/palette/editor";
 import {
@@ -18,7 +19,7 @@ import {
   type Role,
 } from "../lib/palette/engine";
 import { CREATIVE_MODES, foreground, paletteWarnings, randomSeedColour } from "../lib/palette-engine";
-import { createUndoable, loadMood, newVariation, paletteShortcut, persistMood, serializeMood, undoableReducer, undoHistory, redoHistory, HISTORY_LIMIT, MOODS, type MoodState, type StudioAction } from "../lib/palette/studio";
+import { createUndoable, distinctMoodVariation, loadMood, newVariation, paletteShortcut, persistMood, serializeMood, undoableReducer, undoHistory, redoHistory, HISTORY_LIMIT, MOODS, type MoodState, type StudioAction } from "../lib/palette/studio";
 import { colourName } from "../lib/palette/naming";
 import { tonalScale } from "../lib/palette/scales";
 import { contrastGrade, nonTextChecks, semanticCollisions, COLLISION_DISTANCE } from "../lib/palette/contrast";
@@ -93,6 +94,34 @@ const toHex = (value: string) => (value.startsWith("#") ? value : `#${value}`).t
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function PaletteStudio() {
+  const [previewEnabled, setPreviewEnabled] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let checking = false;
+    const refresh = async () => {
+      if (checking || document.visibilityState === "hidden") return;
+      checking = true;
+      try {
+        const settings = await api.settings.getPublic();
+        if (active) setPreviewEnabled(settings.palette_preview_enabled === "true");
+      } catch {
+        if (active) setPreviewEnabled(false);
+      } finally {
+        checking = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+
   const [initial] = useState(() => loadEditor(studioDrafts.get("palette.editor") as Editor | undefined));
   const [initialMood] = useState(() => loadMood(studioDrafts.get("palette.mood") as MoodState | undefined));
   const [studio, dispatchStudio] = useReducer(undoableReducer, undefined, () => createUndoable({ editor: initial.editor, mood: initialMood.mood }));
@@ -138,9 +167,9 @@ export default function PaletteStudio() {
   }, [apply, editor.seed, editor.harmony, editor.variation]);
 
   const generate = useCallback(() => {
-    const variation = newVariation();
+    const variation = distinctMoodVariation(editor.seed, editor.harmony, mood, newVariation());
     regenerate({ variation }, { variation }, "New variation generated. Locked colours were kept.");
-  }, [regenerate]);
+  }, [editor.seed, editor.harmony, mood, regenerate]);
   const randomSeed = () => {
     const variation = newVariation();
     regenerate({ seed: randomSeedColour(variation), variation }, { variation }, "Random seed generated.");
@@ -425,21 +454,25 @@ export default function PaletteStudio() {
                   <button type="button" className="btn-secondary btn-sm" onClick={() => editRoles({ type: "unlockAll" })}>Clear all</button>
                 </p>
               )}
-              <div className="palette-preview-head">
-                <h3 className="palette-group-title">Preview</h3>
-                <button type="button" className="btn-secondary btn-sm" aria-pressed={compare} onClick={() => setCompare((v) => !v)}>Compare light and dark</button>
-              </div>
-              {compare ? (
-                <div className="palette-compare">
-                  {(["light", "dark"] as const).map((t) => (
-                    <section key={t} aria-label={`${t} preview`}>
-                      <h4 className="palette-hint">{t === "light" ? "Light" : "Dark"}</h4>
-                      <Preview palette={editor.variants[t]} />
-                    </section>
-                  ))}
-                </div>
-              ) : (
-                <Preview palette={palette} />
+              {previewEnabled && (
+                <>
+                  <div className="palette-preview-head">
+                    <h3 className="palette-group-title">Preview</h3>
+                    <button type="button" className="btn-secondary btn-sm" aria-pressed={compare} onClick={() => setCompare((v) => !v)}>Compare light and dark</button>
+                  </div>
+                  {compare ? (
+                    <div className="palette-compare">
+                      {(["light", "dark"] as const).map((t) => (
+                        <section key={t} aria-label={`${t} preview`}>
+                          <h4 className="palette-hint">{t === "light" ? "Light" : "Dark"}</h4>
+                          <Preview palette={editor.variants[t]} />
+                        </section>
+                      ))}
+                    </div>
+                  ) : (
+                    <Preview palette={palette} />
+                  )}
+                </>
               )}
             </>
           )}
