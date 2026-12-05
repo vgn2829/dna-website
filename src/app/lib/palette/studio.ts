@@ -1,5 +1,6 @@
 import { paletteReducer, type Editor, type EditorAction } from "./editor";
-import type { Mood } from "./engine";
+import { deriveVisualPalette, type Harmony, type Mood } from "./engine";
+import { okDistance } from "./contrast";
 
 // Palette Studio session state above the existing editor: the mood palette's
 // reproducible settings, an undo/redo history over both, and the keyboard
@@ -35,6 +36,32 @@ export function newVariation() {
   const bytes = new Uint8Array(6);
   try { crypto.getRandomValues(bytes); } catch { for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256); }
   return "v-" + Array.from(bytes, (b) => (b % 36).toString(36)).join("");
+}
+
+/** Choose a reproducible reroll that visibly moves as many unlocked swatches as possible. */
+export function distinctMoodVariation(seed: string, harmony: Harmony, mood: MoodState, variation: string) {
+  const previous = deriveVisualPalette(seed, harmony, mood.mode, mood.variation, mood.locks);
+  const movable = previous.filter(({ index }) =>
+    !mood.locks[index] && !(index === 0 && (mood.mode === "visual" || mood.mode === "exploratory")),
+  );
+  if (!movable.length) return variation;
+
+  const minimum = mood.mode === "minimal" ? .018 : .035;
+  let best = variation, mostChanged = -1, greatestDistance = -1;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const key = attempt ? `${variation.slice(0, 120)}-${attempt}` : variation;
+    const next = deriveVisualPalette(seed, harmony, mood.mode, key, mood.locks);
+    const distances = movable.map(({ index, hex }) => okDistance(hex, next[index].hex));
+    const changed = distances.filter(distance => distance >= minimum).length;
+    const total = distances.reduce((sum, distance) => sum + distance, 0);
+    if (changed > mostChanged || (changed === mostChanged && total > greatestDistance)) {
+      best = key;
+      mostChanged = changed;
+      greatestDistance = total;
+    }
+    if (changed >= Math.min(3, movable.length)) break;
+  }
+  return best;
 }
 
 export type StudioState = { editor: Editor; mood: MoodState };

@@ -17,13 +17,13 @@ const passcodeLimiter = rateLimit({
 router.get('/public', async (req, res) => {
   try {
     const result = await pool.query(
-      `SELECT key, value FROM app_settings WHERE key IN ('public_meet_enabled', 'student_otp_bypass_enabled')`
+      `SELECT key, value FROM app_settings WHERE key IN ('public_meet_enabled', 'student_otp_bypass_enabled', 'palette_preview_enabled')`
     );
-    const settings: Record<string, string> = {};
+    const settings: Record<string, string> = { palette_preview_enabled: 'false' };
     result.rows.forEach((r: { key: string; value: string }) => {
       settings[r.key] = r.value;
     });
-    res.json(settings);
+    res.set('Cache-Control', 'no-store').json(settings);
   } catch (err) {
     console.error('Get public settings error:', err);
     res.status(500).json({ error: 'Internal server error' });
@@ -50,6 +50,10 @@ router.put('/', requireAdmin, async (req, res) => {
   try {
     const schema = z.record(z.string(), z.string());
     const updates = schema.parse(req.body);
+    const palettePreview = updates.palette_preview_enabled;
+    if (palettePreview !== undefined && palettePreview !== 'true' && palettePreview !== 'false') {
+      return res.status(400).json({ error: 'Invalid Palette Preview setting' });
+    }
     const now = new Date().toISOString();
     for (const [key, value] of Object.entries(updates)) {
       await pool.query(`

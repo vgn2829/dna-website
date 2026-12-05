@@ -218,3 +218,49 @@ describe('grey, black and white seeds across all six creative modes', () => {
     expect(lch(before.luxury.find(s => s.name === 'Depth')!.hex).C).toBeGreaterThan(.03);
   });
 });
+
+describe('constrained mood candidate ranking', () => {
+  test('keeps the Visual Analogous companion on its protected hue across rerolls', () => {
+    for (const key of ['one', 'two', 'approved', 'reroll-1']) {
+      const [anchor, companion] = deriveVisualPalette('#6366F1', 'analogous', 'visual', key);
+      expect(anchor.hex).toBe('#6366F1');
+      expect(hueDiff(lch(companion.hex).H, 307.1)).toBeLessThan(3);
+    }
+  });
+
+  test('keeps the Visual Triadic shade neutral with the protected grey seed', () => {
+    for (const key of ['verify', 'one', 'two', 'reroll-1']) {
+      const [, , shade] = deriveVisualPalette('#808080', 'triadic', 'visual', key);
+      expect(lch(shade.hex).C).toBeLessThan(1e-4);
+    }
+  });
+
+  test('keeps the established Minimal and Luxury colour recipes', () => {
+    expect(deriveVisualPalette('#6366F1', 'analogous', 'minimal', 'approved').map(s => s.hex))
+      .toEqual(['#F5F5F7', '#CDCED2', '#8B8C91', '#27272C', '#0076C2']);
+    expect(deriveVisualPalette('#A35C39', 'triadic', 'luxury', 'approved').map(s => s.hex))
+      .toEqual(['#070706', '#352219', '#57566F', '#999F9C', '#D7D4D3']);
+  });
+
+  test('retains seed response and explores different harmony hues in Exploratory', () => {
+    for (const seed of ['#6366F1', '#C44F30', '#19884F']) {
+      const visual = deriveVisualPalette(seed, 'triadic', 'visual', 'approved');
+      const exploratory = deriveVisualPalette(seed, 'triadic', 'exploratory', 'approved');
+      expect(visual[0].hex).toBe(seed);
+      expect(exploratory[0].hex).toBe(seed);
+      expect(Math.max(...[1, 3].map(i => hueDiff(lch(visual[i].hex).H, lch(exploratory[i].hex).H))))
+        .toBeGreaterThan(5);
+    }
+  });
+
+  test('separates Poster tones and reduces competing Cyberpunk accent chroma', () => {
+    const [lead, support, punch] = deriveVisualPalette('#6366F1', 'triadic', 'poster', 'approved').map(s => lch(s.hex));
+    expect(support.L - lead.L).toBeGreaterThan(.10);
+    expect(lead.L - punch.L).toBeGreaterThan(.035);
+
+    const [, , neon, glow, spark] = deriveVisualPalette('#6366F1', 'triadic', 'cyberpunk', 'approved').map(s => lch(s.hex));
+    expect(neon.C).toBeGreaterThan(glow.C);
+    expect(neon.C).toBeGreaterThan(spark.C);
+    expect(Math.min(glow.C, spark.C)).toBeGreaterThan(.10);
+  });
+});

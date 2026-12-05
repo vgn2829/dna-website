@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useId } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Shield, Lock, Plus, Trash2, Video, Image, CalendarDays, X, Eye, EyeOff, Users, Upload, Loader2, Pencil, Star, MessageSquare, Settings, GripVertical, Mail, Radio, Layout, Send, TriangleAlert, LayoutDashboard, FolderOpen, LayoutTemplate, Sparkles, UserRound } from 'lucide-react';
 import { useAppData, type Artwork, type TeamMember, type ClubEvent, type Domain, type VideoResource } from '../context/AppDataContext';
@@ -2610,8 +2610,10 @@ function CommentsTab() {
 
 // ── Settings tab ─────────────────────────────────────────────────────────────
 function SettingsTab() {
+  const featureId = useId();
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState('');
@@ -2634,7 +2636,10 @@ function SettingsTab() {
 
   useEffect(() => {
     api.settings.getAll()
-      .then(setSettings)
+      .then(data => {
+        setSettings(data);
+        setSettingsLoaded(true);
+      })
       .catch(() => setError('Failed to load settings'))
       .finally(() => setLoading(false));
   }, []);
@@ -2656,6 +2661,22 @@ function SettingsTab() {
       setTimeout(() => setSaved(false), 2000);
     } catch {
       setError('Failed to update setting');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTogglePalettePreview = async () => {
+    setSaving(true);
+    setError('');
+    const value = settings.palette_preview_enabled === 'true' ? 'false' : 'true';
+    try {
+      await api.settings.update({ palette_preview_enabled: value });
+      setSettings(prev => ({ ...prev, palette_preview_enabled: value }));
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch {
+      setError('Failed to update Palette Preview');
     } finally {
       setSaving(false);
     }
@@ -2756,6 +2777,7 @@ function SettingsTab() {
 
   const isMeetEnabled = settings.public_meet_enabled === 'true';
   const isOtpBypassEnabled = settings.student_otp_bypass_enabled === 'true';
+  const isPalettePreviewEnabled = settings.palette_preview_enabled === 'true';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 32 }}>
@@ -2772,10 +2794,43 @@ function SettingsTab() {
       </div>
 
       {error && (
-        <p style={{ color: 'var(--color-error)', fontSize: 13, fontFamily: 'var(--font-body)', margin: 0 }}>
+        <p role="alert" style={{ color: 'var(--color-error)', fontSize: 13, fontFamily: 'var(--font-body)', margin: 0 }}>
           {error}
         </p>
       )}
+
+      <section aria-labelledby={`${featureId}-heading`}>
+        <h3 id={`${featureId}-heading`} className="type-headline" style={{ margin: '0 0 var(--space-xs)' }}>Features</h3>
+        <div className="card" style={{ padding: 'var(--space-md) var(--space-lg)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-sm)' }}>
+          <div>
+            <p id={`${featureId}-label`} className="type-body" style={{ margin: '0 0 var(--space-xxs)', fontWeight: 600 }}>Palette Preview</p>
+            <p id={`${featureId}-description`} className="type-caption" style={{ margin: 0, color: 'var(--color-ink-muted)' }}>
+              Control whether users can access the live palette preview.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={isPalettePreviewEnabled}
+            aria-labelledby={`${featureId}-label`}
+            aria-describedby={`${featureId}-description`}
+            className="btn-secondary"
+            disabled={saving || !settingsLoaded}
+            onClick={handleTogglePalettePreview}
+          >
+            <span aria-hidden="true" style={{
+              width: 48, height: 26, borderRadius: 'var(--radius-pill)',
+              background: isPalettePreviewEnabled ? 'var(--color-brand)' : 'var(--color-hairline)',
+              position: 'relative', flexShrink: 0,
+            }}>
+              <span style={{
+                position: 'absolute', top: 3, left: isPalettePreviewEnabled ? 25 : 3,
+                width: 20, height: 20, borderRadius: 'var(--radius-full)', background: 'var(--color-ink)',
+              }} />
+            </span>
+          </button>
+        </div>
+      </section>
 
       <div style={{ border: '1px solid var(--color-border)', borderRadius: 'var(--radius-lg)', overflow: 'hidden' }}>
         <div style={{
@@ -3271,7 +3326,7 @@ function SettingsTab() {
       </div>
 
       {saved && (
-        <p style={{ color: 'var(--color-success)', fontSize: 13, fontFamily: 'var(--font-body)', margin: 0 }}>
+        <p role="status" style={{ color: 'var(--color-success)', fontSize: 13, fontFamily: 'var(--font-body)', margin: 0 }}>
           Settings saved
         </p>
       )}

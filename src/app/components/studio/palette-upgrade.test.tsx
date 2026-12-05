@@ -3,6 +3,7 @@ import { studioDrafts } from "./drafts";
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api } from "../../lib/api";
 import PaletteStudio from "../PaletteStudio";
 import { ContrastChecker } from "./ContrastChecker";
 import { contrastRatio, hexToRgb, rgbToOKLCH } from "../../lib/palette/engine";
@@ -11,6 +12,7 @@ import { contrastRatio, hexToRgb, rgbToOKLCH } from "../../lib/palette/engine";
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 let host: HTMLDivElement, root: Root;
 beforeEach(() => {
+  vi.spyOn(api.settings, "getPublic").mockResolvedValue({});
   studioDrafts.clear();
   localStorage.clear();
   host = document.createElement("div");
@@ -245,4 +247,27 @@ it("text fields keep Space and native text undo; the export dialog keeps its key
   }
   expect(moodHexes()).toEqual(before);
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+});
+
+it("hides live Preview by default and restores both existing views when enabled", async () => {
+  await render(<PaletteStudio />);
+  expect(host.querySelector(".palette-preview-head")).toBeNull();
+  expect(button("Compare light and dark")).toBeUndefined();
+  const before = moodHexes();
+  await click(button("Generate"));
+  expect(moodHexes()).not.toEqual(before);
+
+  vi.mocked(api.settings.getPublic).mockResolvedValue({ palette_preview_enabled: "true" });
+  await act(() => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector(".palette-preview-head")?.textContent).toContain("Preview");
+  expect(host.querySelector(".palette-compare")).toBeNull();
+  await click(button("Compare light and dark"));
+  expect(host.querySelector('[aria-label="light preview"]')).not.toBeNull();
+  expect(host.querySelector('[aria-label="dark preview"]')).not.toBeNull();
+
+  vi.mocked(api.settings.getPublic).mockResolvedValue({ palette_preview_enabled: "false" });
+  await act(() => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector(".palette-preview-head")).toBeNull();
+  expect(host.querySelector(".palette-compare")).toBeNull();
+  expect(moodHexes()).toHaveLength(5);
 });
