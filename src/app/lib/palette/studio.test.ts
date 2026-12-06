@@ -128,3 +128,11 @@ it("selects a reproducible regeneration with meaningful movement and exact locks
   expect(after.filter(({ index, hex }) => okDistance(hex, before[index].hex) >= .035)).toHaveLength(3);
   expect(parseMood(serializeMood({ ...mood, variation: next })).variation).toBe(next);
 });
+
+it("keeps version-one recipes on the original engine until an explicit upgrade", () => {
+  const mood = parseMood('{"version":1,"mode":"minimal","variation":"v1","locks":{"2":"#ABCDEF"}}');
+  expect(mood.engine).toBeUndefined();
+  expect(JSON.parse(serializeMood(mood)).version).toBe(1);
+  const next = parseMood(serializeMood({ ...mood, engine: 2 }));
+  expect(next).toEqual({ ...mood, engine: 2 });
+});

@@ -16,11 +16,11 @@ export function parseEditor(text: string): Editor {
   return {...base,variants:{light:checkedPalette(record(value.variants?.light)),dark:checkedPalette(record(value.variants?.dark))}};
 }
 export const serializeEditor=(editor: Editor)=>JSON.stringify({version:1,...editor});
-export function loadEditor(memory?: Editor): {editor:Editor;error?:string;shared?:boolean} {
+export function loadEditor(memory?: Editor): {editor:Editor;error?:string;shared?:boolean;restored?:boolean} {
   try {const shared=new URLSearchParams(window.location.search).get('palette');if(shared)return {editor:parseEditor(shared),shared:true};}
-  catch(error){return {editor:memory||createEditor(),error:error instanceof Error?error.message:'Invalid shared recipe'};}
-  if(memory)return {editor:memory};
-  try {const saved=localStorage.getItem(KEY);if(saved)return {editor:parseEditor(saved)};}catch{/* Session memory remains available. */}
+  catch(error){return {editor:memory||createEditor(),error:error instanceof Error?error.message:'Invalid shared recipe',restored:!!memory};}
+  if(memory)return {editor:memory,restored:true};
+  try {const saved=localStorage.getItem(KEY);if(saved)return {editor:parseEditor(saved),restored:true};}catch{/* Session memory remains available. */}
   return {editor:createEditor()};
 }
 export function persistEditor(editor: Editor){try{localStorage.setItem(KEY,serializeEditor(editor));return true;}catch{return false;}}

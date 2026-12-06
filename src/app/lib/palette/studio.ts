@@ -1,6 +1,9 @@
-import { paletteReducer, type Editor, type EditorAction } from "./editor";
-import { deriveVisualPalette, type Harmony, type Mood } from "./engine";
+import { createEditor, paletteReducer, type Editor, type EditorAction } from "./editor";
+import { checkedPalette, deriveVisualPalette, HARMONY_MODES, type Harmony, type Mood } from "./engine";
 import { okDistance } from "./contrast";
+import { loadEditor } from "./persistence";
+import { CREATIVE_MODES as LOCAL_MODES, deriveVisualPalette as deriveLocal, randomSeedColour as localRandomSeed } from "./local/engine";
+import { buildPalette, buildDistinctPalette, type PaletteSettings } from "./local/generation";
 
 // Palette Studio session state above the existing editor: the mood palette's
 // reproducible settings, an undo/redo history over both, and the keyboard
@@ -8,38 +11,46 @@ import { okDistance } from "./contrast";
 // use their own versioned key so existing saved palettes keep loading.
 
 export const MOODS: Mood[] = ["visual", "minimal", "poster", "luxury", "cyberpunk", "exploratory"];
-export type MoodState = { mode: Mood; variation: string; locks: Record<string, string> };
+export type MoodState = { mode: Mood; variation: string; locks: Record<string, string>; engine?: 2 };
 export const createMood = (): MoodState => ({ mode: "visual", variation: "mood-1", locks: {} });
+
+const newMood = (): MoodState => ({ mode: "visual", variation: "dna-1", locks: {}, engine: 2 });
+export const creativeModes = LOCAL_MODES;
 
 const MOOD_KEY = "dna.studio.palette.mood.v1";
 export function parseMood(text: string): MoodState {
   if (text.length > 2000) throw new Error("Mood recipe exceeds size limit");
   const value = JSON.parse(text);
-  if (value?.version !== 1 || !MOODS.includes(value.mode) || typeof value.variation !== "string" || value.variation.length > 128) throw new Error("Invalid mood recipe");
+  if ((value?.version !== 1 && value?.version !== 2) || !MOODS.includes(value.mode) || typeof value.variation !== "string" || value.variation.length > 128) throw new Error("Invalid mood recipe");
   const locks = value.locks ?? {};
   if (typeof locks !== "object" || Array.isArray(locks) || !Object.entries(locks).every(([k, v]) => /^[0-4]$/.test(k) && typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v))) throw new Error("Invalid mood locks");
-  return { mode: value.mode, variation: value.variation, locks: { ...locks } };
+  return { mode: value.mode, variation: value.variation, locks: { ...locks }, ...(value.version === 2 ? { engine: 2 as const } : {}) };
 }
-export const serializeMood = (mood: MoodState) => JSON.stringify({ version: 1, ...mood });
+export const serializeMood = (mood: MoodState) => JSON.stringify({ version: mood.engine ?? 1, mode: mood.mode, variation: mood.variation, locks: mood.locks });
 /** Shared link (`?mood=`) first, then same-tab memory, then storage, then defaults. Never throws. */
-export function loadMood(memory?: MoodState): { mood: MoodState; shared?: boolean; error?: string } {
+export function loadMood(memory?: MoodState, useLegacyDefault = false): { mood: MoodState; shared?: boolean; error?: string } {
   try { const shared = new URLSearchParams(window.location.search).get("mood"); if (shared) return { mood: parseMood(shared), shared: true }; }
-  catch (error) { return { mood: memory || createMood(), error: error instanceof Error ? error.message : "Invalid shared mood" }; }
+  catch (error) { return { mood: memory || (useLegacyDefault ? createMood() : newMood()), error: error instanceof Error ? error.message : "Invalid shared mood" }; }
   if (memory) return { mood: memory };
   try { const saved = localStorage.getItem(MOOD_KEY); if (saved) return { mood: parseMood(saved) }; } catch { /* Defaults remain available. */ }
-  return { mood: createMood() };
+  return { mood: useLegacyDefault ? createMood() : newMood() };
 }
 export function persistMood(mood: MoodState) { try { localStorage.setItem(MOOD_KEY, serializeMood(mood)); return true; } catch { return false; } }
 
 /** A short reproducible variation token, e.g. `v-k3x9q2`. */
-export function newVariation() {
-  const bytes = new Uint8Array(6);
+export function newVariation(engine?: 2) {
+  const bytes = new Uint8Array(engine === 2 ? 4 : 6);
   try { crypto.getRandomValues(bytes); } catch { for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256); }
+  if (engine === 2) return "v-" + Array.from(bytes, b => b.toString(36).padStart(2, "0")).join("").slice(0, 6);
   return "v-" + Array.from(bytes, (b) => (b % 36).toString(36)).join("");
 }
 
 /** Choose a reproducible reroll that visibly moves as many unlocked swatches as possible. */
 export function distinctMoodVariation(seed: string, harmony: Harmony, mood: MoodState, variation: string) {
+  if (mood.engine === 2) {
+    const settings = localPaletteSettings({ seed, harmony, locks: {} }, mood);
+    return buildDistinctPalette({ ...settings, variation }, deriveLocal(seed, harmony, mood.mode, mood.variation, mood.locks)).variation;
+  }
   const previous = deriveVisualPalette(seed, harmony, mood.mode, mood.variation, mood.locks);
   const movable = previous.filter(({ index }) =>
     !mood.locks[index] && !(index === 0 && (mood.mode === "visual" || mood.mode === "exploratory")),
@@ -64,6 +75,54 @@ export function distinctMoodVariation(seed: string, harmony: Harmony, mood: Mood
   return best;
 }
 
+export function studioSwatches(editor: Editor, mood: MoodState) {
+  const derive = mood.engine === 2 ? deriveLocal : deriveVisualPalette;
+  return derive(editor.seed, editor.harmony, mood.mode, mood.variation, mood.locks);
+}
+
+export function localPaletteSettings(editor: Pick<Editor, "seed" | "harmony" | "locks">, mood: MoodState, darkMode = false): PaletteSettings {
+  return { seed: editor.seed, harmony: editor.harmony, visualMode: mood.mode, variation: mood.variation,
+    creativeLocks: mood.locks, roleLocks: Object.fromEntries(Object.entries(editor.locks).filter(([, value]) => value !== undefined)) as PaletteSettings["roleLocks"], darkMode };
+}
+
+function regenerateLocal(editor: Editor, mood: MoodState): Editor {
+  const settings = localPaletteSettings(editor, mood);
+  const light = buildPalette(settings);
+  const dark = buildPalette({ ...settings, darkMode: true }, light);
+  return { ...editor, variation: mood.variation, variants: { light: checkedPalette(light.roles), dark: checkedPalette(dark.roles) } };
+}
+
+export const randomStudioSeed = localRandomSeed;
+
+/** Load the production link format and the standalone, pre-port local recipe. */
+export function loadStudio(editorMemory?: Editor, moodMemory?: MoodState) {
+  const params = new URLSearchParams(window.location.search);
+  const shared = params.get("palette");
+  if (shared && shared.length <= 5000 && !params.has("mood")) {
+    try {
+      const recipe = JSON.parse(shared);
+      if (recipe?.version === 1 && typeof recipe.dark === "boolean" &&
+          typeof recipe.seed === "string" && typeof recipe.harmony === "string" &&
+          Object.prototype.hasOwnProperty.call(HARMONY_MODES, recipe.harmony) && /^#[0-9a-f]{6}$/i.test(recipe.seed)) {
+        const mood = parseMood(JSON.stringify({ version: 2, mode: MOODS.includes(recipe.mood) ? recipe.mood : "visual", variation: recipe.variation, locks: recipe.creativeLocks }));
+        const locks = recipe.locks;
+        if (!locks || typeof locks !== "object" || Array.isArray(locks)) throw new Error("Invalid role locks");
+        const editor = createEditor(recipe.seed, recipe.harmony, {}, mood.variation);
+        for (const [role, hex] of Object.entries(locks)) {
+          if (!Object.prototype.hasOwnProperty.call(editor.variants.light, role) || typeof hex !== "string" || !/^#[0-9a-f]{6}$/i.test(hex)) throw new Error("Invalid role lock");
+        }
+        return { editor: regenerateLocal({ ...editor, locks }, mood), mood, shared: true, theme: recipe.dark ? "dark" as const : "light" as const };
+      }
+    } catch { /* The normal recipe loader reports invalid links. */ }
+  }
+  const initial = loadEditor(editorMemory);
+  const initialMood = initial.shared && !params.has("mood") ? { mood: createMood() } : loadMood(moodMemory, initial.restored || initial.shared);
+  const shouldGenerate = !initial.shared && (!initial.restored || initialMood.shared);
+  const editor = shouldGenerate && initialMood.mood.engine === 2
+    ? regenerateLocal(initial.editor, initialMood.mood) : initial.editor;
+  return { editor, mood: initialMood.mood, shared: initial.shared || initialMood.shared, error: initial.error || initialMood.error, theme: undefined };
+}
+
 export type StudioState = { editor: Editor; mood: MoodState };
 export type StudioAction =
   | { type: "editor"; action: EditorAction }
@@ -71,9 +130,20 @@ export type StudioAction =
   /** Several changes recorded as one undo step (e.g. Generate rerolls roles and mood together). */
   | { type: "batch"; actions: StudioAction[] };
 export function studioReducer(state: StudioState, action: StudioAction): StudioState {
-  if (action.type === "batch") return action.actions.reduce(studioReducer, state);
+  const next = applyStudioAction(state, action);
+  if (next === state || next.mood.engine !== 2) return next;
+  return { ...next, editor: regenerateLocal(next.editor, next.mood) };
+}
+
+function applyStudioAction(state: StudioState, action: StudioAction): StudioState {
+  if (action.type === "batch") return action.actions.reduce(applyStudioAction, state);
   if (action.type === "editor") {
-    const editor = paletteReducer(state.editor, action.action);
+    const edit = action.action;
+    const editor = state.mood.engine === 2 && edit.type === "edit"
+      ? { ...state.editor, locks: { ...state.editor.locks, [edit.role]: edit.value.toUpperCase() } }
+      : state.mood.engine === 2 && edit.type === "generate"
+        ? { ...state.editor, seed: edit.seed.toUpperCase(), harmony: edit.harmony }
+        : paletteReducer(state.editor, edit);
     return editor === state.editor ? state : { ...state, editor };
   }
   return { ...state, mood: { ...state.mood, ...action.patch } };

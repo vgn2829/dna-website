@@ -66,6 +66,8 @@ const roleHex = (key: string) =>
 const docButton = (text: string) =>
   Array.from(document.querySelectorAll("button")).find((b) => b.textContent === text)!;
 it("palette edits and locks survive regeneration and theme switching", async () => {
+  // Exercise the saved version-one recipe contract explicitly.
+  localStorage.setItem("dna.studio.palette.mood.v1", JSON.stringify({ version: 1, mode: "visual", variation: "mood-1", locks: {} }));
   await render(<PaletteStudio />);
   const edit = host.querySelector<HTMLInputElement>(
     '[aria-label="Edit Accent"]',
@@ -107,6 +109,8 @@ it("clipboard rejection never reports success and CSS remains downloadable", asy
   expect(docButton("Download CSS")).toBeTruthy();
 });
 it("mood changes remain separate and accessibility names the pair criteria", async () => {
+  // Exercise the saved version-one recipe contract explicitly.
+  localStorage.setItem("dna.studio.palette.mood.v1", JSON.stringify({ version: 1, mode: "visual", variation: "mood-1", locks: {} }));
   await render(<PaletteStudio />);
   const roles = roleHex("primary") + roleHex("accent");
   const swatches = Array.from(host.querySelectorAll(".palette-column-hex")).map((b) => b.textContent).join();
