@@ -1,10 +1,9 @@
 import { useState, useCallback, useEffect, useMemo, useReducer, useRef, useId, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Check, Copy, Crosshair, Dices, Download, Lock, LockOpen, Pipette, Redo2, Undo2 } from "lucide-react";
 import { api } from "../lib/api";
-import { loadEditor, persistEditor, serializeEditor } from "../lib/palette/persistence";
+import { persistEditor, serializeEditor } from "../lib/palette/persistence";
 import { paletteCSS, type Editor, type EditorAction, type Theme } from "../lib/palette/editor";
 import {
-  deriveVisualPalette,
   scorePalette,
   analyzeCB,
   HARMONY_MODES,
@@ -19,11 +18,18 @@ import {
   type Role,
 } from "../lib/palette/engine";
 import { CREATIVE_MODES, foreground, paletteWarnings, randomSeedColour } from "../lib/palette-engine";
-import { createUndoable, distinctMoodVariation, loadMood, newVariation, paletteShortcut, persistMood, serializeMood, undoableReducer, undoHistory, redoHistory, HISTORY_LIMIT, MOODS, type MoodState, type StudioAction } from "../lib/palette/studio";
+import { createUndoable, creativeModes, distinctMoodVariation, loadStudio, localPaletteSettings, newVariation, randomStudioSeed, studioSwatches, paletteShortcut, persistMood, serializeMood, undoableReducer, undoHistory, redoHistory, HISTORY_LIMIT, MOODS, type MoodState, type StudioAction } from "../lib/palette/studio";
 import { colourName } from "../lib/palette/naming";
 import { tonalScale } from "../lib/palette/scales";
 import { contrastGrade, nonTextChecks, semanticCollisions, COLLISION_DISTANCE } from "../lib/palette/contrast";
 import { EXPORT_FORMATS, exportPalette, moodCss, type ExportFormat } from "../lib/palette/export";
+import { WorkerClient } from "../lib/studio/jobs";
+import type { PaletteResponse } from "../lib/palette/local/generation";
+import {
+  analyzeCB as analyzeLocalCB, colourName as localColourName, contrastRatio as localContrastRatio,
+  paletteWarnings as localWarnings, rgbToOKLCH as localOKLCH, scorePalette as scoreLocal,
+  simulateCB as simulateLocalCB, tonalScale as localScale,
+} from "../lib/palette/local/engine";
 import { studioDrafts, useStudioDraft } from "./studio/drafts";
 import { copyText, saveBlob } from "./StudioUI";
 import { LibraryDialog } from "./assets/LibraryDialog";
@@ -122,19 +128,30 @@ export default function PaletteStudio() {
     };
   }, []);
 
-  const [initial] = useState(() => loadEditor(studioDrafts.get("palette.editor") as Editor | undefined));
-  const [initialMood] = useState(() => loadMood(studioDrafts.get("palette.mood") as MoodState | undefined));
-  const [studio, dispatchStudio] = useReducer(undoableReducer, undefined, () => createUndoable({ editor: initial.editor, mood: initialMood.mood }));
+  const [initial] = useState(() => loadStudio(studioDrafts.get("palette.editor") as Editor | undefined, studioDrafts.get("palette.mood") as MoodState | undefined));
+  const [studio, dispatchStudio] = useReducer(undoableReducer, undefined, () => createUndoable({ editor: initial.editor, mood: initial.mood }));
   const { editor, mood } = studio.history.present;
-  const apply = useCallback((action: StudioAction, coalesce = "") => dispatchStudio({ type: "apply", action, coalesce, at: Date.now() }), []);
+  const worker = useRef<WorkerClient<string> | null>(null);
+  const cancelReroll = useCallback(() => {
+    const active = worker.current;
+    worker.current = null;
+    active?.cancel();
+  }, []);
+  useEffect(() => cancelReroll, [cancelReroll]);
+  const apply = useCallback((action: StudioAction, coalesce = "") => {
+    if (worker.current) setMessage("");
+    cancelReroll();
+    dispatchStudio({ type: "apply", action, coalesce, at: Date.now() });
+  }, [cancelReroll]);
   const editRoles = (action: EditorAction, coalesce = "") => apply({ type: "editor", action }, coalesce);
 
   const [theme, setTheme] = useStudioDraft<Theme>("palette.theme", "light");
+  useEffect(() => { if (initial.theme) setTheme(initial.theme); }, [initial.theme, setTheme]);
   const [savedTab, setTab] = useStudioDraft("palette.tab", "palette");
   const tab = UI_TABS.some((t) => t.id === savedTab) ? savedTab : "palette";
   const [compare, setCompare] = useState(false);
   const [seedInput, setSeedInput] = useState(editor.seed);
-  const [message, setMessage] = useState(initial.error || initialMood.error || (initial.shared || initialMood.shared ? "Shared palette recipe loaded." : ""));
+  const [message, setMessage] = useState(initial.error || (initial.shared ? "Shared palette recipe loaded." : ""));
   const [copied, setCopied] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -145,17 +162,21 @@ export default function PaletteStudio() {
   // The seed field follows the committed seed (generation, use-as-seed, undo).
   useEffect(() => setSeedInput(editor.seed), [editor.seed]);
   useEffect(() => {
-    if (!initial.shared && !initialMood.shared) return;
+    if (!initial.shared) return;
     const url = new URL(window.location.href);
     url.searchParams.delete("palette");
     url.searchParams.delete("mood");
     window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
-  }, [initial.shared, initialMood.shared]);
+  }, [initial.shared]);
 
   const palette = editor.variants[theme];
+  const isLocal = mood.engine === 2;
+  const nameColour = isLocal ? localColourName : colourName;
+  const toOKLCH = isLocal ? localOKLCH : rgbToOKLCH;
+  const scale = isLocal ? localScale : tonalScale;
   const creative = useMemo(
-    () => deriveVisualPalette(editor.seed, editor.harmony, mood.mode, mood.variation, mood.locks),
-    [editor.seed, editor.harmony, mood],
+    () => studioSwatches(editor, mood),
+    [editor, mood],
   );
 
   /** Regenerates both theme variants (locks preserved) and optionally patches the mood, as one undo step. */
@@ -167,19 +188,42 @@ export default function PaletteStudio() {
   }, [apply, editor.seed, editor.harmony, editor.variation]);
 
   const generate = useCallback(() => {
-    const variation = distinctMoodVariation(editor.seed, editor.harmony, mood, newVariation());
-    regenerate({ variation }, { variation }, "New variation generated. Locked colours were kept.");
-  }, [editor.seed, editor.harmony, mood, regenerate]);
+    cancelReroll();
+    const startingVariation = newVariation(mood.engine);
+    const complete = (variation: string) =>
+      regenerate({ variation }, { variation }, "New variation generated. Locked colours were kept.");
+    const fallback = () => complete(distinctMoodVariation(editor.seed, editor.harmony, mood, startingVariation));
+    if (mood.engine !== 2 || typeof Worker === "undefined") {
+      fallback();
+      return;
+    }
+    const client = new WorkerClient(
+      () => new Worker(new URL("../lib/palette/local/generation.worker.ts", import.meta.url), { type: "module" }),
+      (result: PaletteResponse) => {
+        if ("error" in result) throw new Error(result.error);
+        return result.snapshot.variation;
+      },
+    );
+    worker.current = client;
+    setMessage("Generating palette…");
+    const timeout = window.setTimeout(() => client.cancel(new Error("Palette worker timed out")), 5000);
+    void client.request({ settings: localPaletteSettings(editor, { ...mood, variation: startingVariation }), previous: creative })
+      .then(variation => { if (worker.current === client) complete(variation); })
+      .catch(() => { if (worker.current === client) fallback(); })
+      .finally(() => window.clearTimeout(timeout));
+  }, [cancelReroll, creative, editor, mood, regenerate]);
   const randomSeed = () => {
-    const variation = newVariation();
-    regenerate({ seed: randomSeedColour(variation), variation }, { variation }, "Random seed generated.");
+    const variation = newVariation(mood.engine);
+    const seed = (mood.engine === 2 ? randomStudioSeed : randomSeedColour)(variation);
+    regenerate({ seed, variation }, { variation }, "Random seed generated.");
   };
   const travel = useCallback((direction: "undo" | "redo") => {
     const history = direction === "undo" ? undoHistory(studio.history) : redoHistory(studio.history);
     if (history === studio.history) return;
+    cancelReroll();
     dispatchStudio({ type: direction });
     setMessage(direction === "undo" ? "Undone." : "Redone.");
-  }, [studio.history]);
+  }, [cancelReroll, studio.history]);
 
   // Space / Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y — policy in paletteShortcut (lib/palette/studio.ts).
   const keyHandlers = useRef({ generate, travel, exportOpen });
@@ -239,13 +283,22 @@ export default function PaletteStudio() {
   };
 
   const symbolism = getSeedSymbolism(editor.seed);
-  const warnings = paletteWarnings(palette);
+  const warnings = (mood.engine === 2 ? localWarnings : paletteWarnings)(palette);
   const lockedCount = Object.keys(mood.locks).length;
   const roleLockCount = Object.keys(editor.locks).length;
-  const fitness = useMemo(() => scorePalette(palette), [palette]);
-  const cbData = useMemo(() => analyzeCB(palette), [palette]);
+  const fitness = useMemo(() => {
+    if (mood.engine !== 2) return scorePalette(palette);
+    const result = scoreLocal(palette);
+    const pairs = Object.fromEntries(Object.entries(result.pairs).map(([label, pair]) => [label, { ...pair, cr: pair.ratio }]));
+    return { ...result, pairs };
+  }, [mood.engine, palette]);
+  const cbData = useMemo(() => {
+    if (mood.engine !== 2) return analyzeCB(palette);
+    return Object.fromEntries(Object.entries(analyzeLocalCB(palette)).map(([type, data]) =>
+      [type, { textBgCR: Number(data.textBgCR), primaryBgCR: Number(data.primaryBgCR) }]));
+  }, [mood.engine, palette]);
   const pairs = Object.values(fitness.pairs);
-  const passRate = Math.round((pairs.filter((p) => p.cr >= 4.5).length / pairs.length) * 100);
+  const passRate = isLocal ? fitness.score : Math.round((pairs.filter((p) => p.cr >= 4.5).length / pairs.length) * 100);
   const ids = useId();
   const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
@@ -308,7 +361,7 @@ export default function PaletteStudio() {
               <button type="button" key={key} className="segmented-item" aria-pressed={mood.mode === key} onClick={() => apply({ type: "mood", patch: { mode: key } })}>{CREATIVE_MODES[key].label}</button>
             ))}
           </div>
-          <p className="palette-hint">{CREATIVE_MODES[mood.mode].description}</p>
+          <p className="palette-hint">{(mood.engine === 2 ? creativeModes : CREATIVE_MODES)[mood.mode].description}</p>
         </div>
       </div>
 
@@ -317,7 +370,7 @@ export default function PaletteStudio() {
         <div className="palette-columns">
           {creative.map((swatch) => {
             const locked = !!mood.locks[swatch.index];
-            const name = colourName(swatch.hex), { L, C, H } = rgbToOKLCH(hexToRgb(swatch.hex));
+            const name = nameColour(swatch.hex), { L, C, H } = toOKLCH(hexToRgb(swatch.hex));
             const id = `col-${swatch.index}`;
             return (
               <div key={swatch.index} className="palette-column" role="group" aria-label={`${swatch.name}: ${name}, ${swatch.hex}${locked ? ", locked" : ""}`} style={{ background: swatch.hex, color: foreground(swatch.hex) }}>
@@ -361,6 +414,7 @@ export default function PaletteStudio() {
         )}
         <details className="palette-disclosure">
           <summary>Reproducible variation: <code>{mood.variation}</code></summary>
+          {mood.engine !== 2 && <button type="button" className="btn-secondary btn-sm" onClick={() => apply({ type: "mood", patch: { engine: 2 } })}>Use latest engine</button>}
           <label className="palette-variation">
             The same seed, harmony, mode, locks and variation always reproduce this palette.
             <input className="input-base" maxLength={128} value={mood.variation} onChange={(e) => regenerate({ variation: e.target.value }, { variation: e.target.value }, "", "variation")} aria-label="Palette variation" />
@@ -376,9 +430,9 @@ export default function PaletteStudio() {
         <div className="palette-scales">
           {creative.map((swatch) => (
             <div key={swatch.index} className="palette-scale-row" role="group" aria-label={`${swatch.name} tonal scale`}>
-              <div className="palette-scale-label"><strong>{swatch.name}</strong><span>{colourName(swatch.hex)}</span></div>
+              <div className="palette-scale-label"><strong>{swatch.name}</strong><span>{nameColour(swatch.hex)}</span></div>
               <div className="palette-scale-steps">
-                {tonalScale(swatch.hex).map((step) => {
+                {scale(swatch.hex).map((step) => {
                   const id = `scale-${swatch.index}-${step.step}`;
                   return (
                     <button type="button" key={step.step} className="palette-scale-step" style={{ background: step.hex, color: foreground(step.hex) }} onClick={() => copyColor(step.hex, id)} aria-label={`Copy ${swatch.name} ${step.step} ${step.hex}${step.source ? " (source colour)" : ""}`}>
@@ -396,7 +450,7 @@ export default function PaletteStudio() {
       {/* ── Accessibility of the creative palette ──────────────────────── */}
       <details className="palette-section palette-disclosure">
         <summary>Colour details and contrast pairs</summary>
-        <PaletteContrast swatches={creative} />
+        <PaletteContrast swatches={creative} local={isLocal} />
       </details>
 
       {/* ── UI system ──────────────────────────────────────────────────── */}
@@ -404,7 +458,7 @@ export default function PaletteStudio() {
         <div className="palette-section-head">
           <div>
             <h2 className="type-headline palette-section-title" id={`${ids}-ui`}>UI system</h2>
-            <p className="palette-hint">18 interface roles from the same seed and harmony, repaired to WCAG AA (4.5:1) unless a lock prevents it.</p>
+            <p className="palette-hint">{mood.engine === 2 ? "18 interface roles derived from the creative palette, repaired to WCAG AA (4.5:1) unless a lock prevents it." : "18 interface roles from the same seed and harmony, repaired to WCAG AA (4.5:1) unless a lock prevents it."}</p>
           </div>
           <div className="segmented" role="group" aria-label="UI system theme">
             <button type="button" className="segmented-item" aria-pressed={theme === "light"} onClick={() => setTheme("light")}>Light</button>
@@ -482,7 +536,7 @@ export default function PaletteStudio() {
               <RoleChecks palette={palette} theme={theme} />
             </>
           )}
-          {tab === "colorblind" && <ColorBlindTab palette={palette} cbData={cbData} />}
+          {tab === "colorblind" && <ColorBlindTab palette={palette} cbData={cbData} local={mood.engine === 2} />}
         </div>
       </section>
 
@@ -493,6 +547,7 @@ export default function PaletteStudio() {
           swatches={creative}
           title={`${CREATIVE_MODES[mood.mode].label} · ${HARMONY_MODES[editor.harmony].label} · seed ${editor.seed}`}
           onShare={shareRecipe}
+          local={isLocal}
         />
       )}
     </div>
@@ -503,16 +558,19 @@ export default function PaletteStudio() {
 // SUB-COMPONENTS
 // ─────────────────────────────────────────────────────────────────────────────
 
-type Swatch = ReturnType<typeof deriveVisualPalette>[number];
+type Swatch = ReturnType<typeof studioSwatches>[number];
 
 /** Pairwise WCAG contrast for the creative palette: harmony is not accessibility. */
-function PaletteContrast({ swatches }: { swatches: Swatch[] }) {
+function PaletteContrast({ swatches, local }: { swatches: Swatch[]; local: boolean }) {
+  const nameColour = local ? localColourName : colourName;
+  const toOKLCH = local ? localOKLCH : rgbToOKLCH;
+  const ratioFor = local ? localContrastRatio : contrastRatio;
   const pairs: { a: Swatch; b: Swatch; ratio: number }[] = [];
   for (let i = 0; i < swatches.length; i++) for (let j = i + 1; j < swatches.length; j++) {
     const [a, b] = [swatches[i], swatches[j]];
     // Show the lighter colour as background so the pair reads as text-on-surface.
-    const ordered = rgbToOKLCH(hexToRgb(a.hex)).L >= rgbToOKLCH(hexToRgb(b.hex)).L ? { a: b, b: a } : { a, b };
-    pairs.push({ ...ordered, ratio: contrastRatio(hexToRgb(a.hex), hexToRgb(b.hex)) });
+    const ordered = toOKLCH(hexToRgb(a.hex)).L >= toOKLCH(hexToRgb(b.hex)).L ? { a: b, b: a } : { a, b };
+    pairs.push({ ...ordered, ratio: ratioFor(hexToRgb(a.hex), hexToRgb(b.hex)) });
   }
   pairs.sort((x, y) => y.ratio - x.ratio);
   return (
@@ -523,11 +581,11 @@ function PaletteContrast({ swatches }: { swatches: Swatch[] }) {
           <thead><tr><th scope="col">Role</th><th scope="col">Name</th><th scope="col">HEX</th><th scope="col">RGB</th><th scope="col">OKLCH</th><th scope="col">Best text</th></tr></thead>
           <tbody>
             {swatches.map((s) => {
-              const { r, g, b } = hexToRgb(s.hex), { L, C, H } = rgbToOKLCH(hexToRgb(s.hex)), fg = foreground(s.hex), ratio = contrastRatio(hexToRgb(fg), hexToRgb(s.hex));
+              const { r, g, b } = hexToRgb(s.hex), { L, C, H } = toOKLCH(hexToRgb(s.hex)), fg = foreground(s.hex), ratio = ratioFor(hexToRgb(fg), hexToRgb(s.hex));
               return (
                 <tr key={s.index}>
                   <th scope="row"><span className="palette-dot" style={{ background: s.hex }} aria-hidden="true" />{s.name}</th>
-                  <td>{colourName(s.hex)}</td>
+                  <td>{nameColour(s.hex)}</td>
                   <td className="is-mono">{s.hex}</td>
                   <td className="is-mono">{[r, g, b].map((v) => Math.round(v * 255)).join(", ")}</td>
                   <td className="is-mono">{(L * 100).toFixed(1)}% {C.toFixed(3)} {C < 1e-4 ? 0 : H.toFixed(1)}</td>
@@ -560,7 +618,7 @@ function PaletteContrast({ swatches }: { swatches: Swatch[] }) {
   );
 }
 
-function ExportDialog({ onClose, editor, swatches, title, onShare }: { onClose: () => void; editor: Editor; swatches: Swatch[]; title: string; onShare: () => Promise<boolean> }) {
+function ExportDialog({ onClose, editor, swatches, title, onShare, local }: { onClose: () => void; editor: Editor; swatches: Swatch[]; title: string; onShare: () => Promise<boolean>; local: boolean }) {
   type Format = "css" | ExportFormat | "json";
   const formats: { id: Format; label: string; filename: string; mime: string }[] = [
     { id: "css", label: "CSS variables", filename: "dna-palette.css", mime: "text/css" },
@@ -572,7 +630,7 @@ function ExportDialog({ onClose, editor, swatches, title, onShare }: { onClose: 
   const [includeRoles, setIncludeRoles] = useState(true);
   const [status, setStatus] = useState("");
   const meta = formats.find((f) => f.id === format)!;
-  const input = { swatches: swatches.map((s) => ({ role: s.name, hex: s.hex })), themes: includeRoles ? editor.variants : undefined, includeScales, title };
+  const input = { swatches: swatches.map((s) => ({ role: s.name, hex: s.hex })), themes: includeRoles ? editor.variants : undefined, includeScales, title, local };
   let output = "", error = "";
   try {
     output =
@@ -767,8 +825,10 @@ function AccessibilityTab({ palette, fitness }: { palette: Palette; fitness: Ret
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 280px), 1fr))", gap: 10 }}>
       {Object.entries(fitness.pairs).map(([name, data]) => {
         const parts  = name.split(" / ");
-        const fgHex  = palette[keyMap[parts[0]]] || palette.text;
-        const bgHex  = palette[keyMap[parts[1]]] || palette.bg;
+        const fgRole = "fg" in data ? data.fg as Role : keyMap[parts[0]];
+        const bgRole = "bg" in data ? data.bg as Role : keyMap[parts[1]];
+        const fgHex = palette[fgRole] || palette.text;
+        const bgHex = palette[bgRole] || palette.bg;
 
         return (
           <div
@@ -808,7 +868,8 @@ function AccessibilityTab({ palette, fitness }: { palette: Palette; fitness: Ret
   );
 }
 
-function ColorBlindTab({ palette, cbData }: { palette: Palette; cbData: ReturnType<typeof analyzeCB> }) {
+function ColorBlindTab({ palette, cbData, local }: { palette: Palette; cbData: ReturnType<typeof analyzeCB>; local: boolean }) {
+  const simulate = local ? simulateLocalCB : simulateCB;
   const names: Record<string, string> = {
     protanopia:   "Protanopia (Red-blind)",
     deuteranopia: "Deuteranopia (Green-blind)",
@@ -829,7 +890,7 @@ function ColorBlindTab({ palette, cbData }: { palette: Palette; cbData: ReturnTy
           {/* Card header */}
           <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--color-hairline)" }}>
             <div style={{ fontSize: 10, fontWeight: 600, letterSpacing: ".1em", textTransform: "uppercase", color: "var(--color-ink-muted)", marginBottom: 3 }}>
-              Approximate simulation (Brettel 1997)
+              Approximate simulation ({local ? "Machado 2009" : "Brettel 1997"})
             </div>
             <div style={{ fontSize: 13, fontWeight: 700, color: "var(--color-ink)" }}>
               {names[type]}
@@ -839,7 +900,7 @@ function ColorBlindTab({ palette, cbData }: { palette: Palette; cbData: ReturnTy
           <div style={{ padding: "12px 14px" }}>
             <div style={{ display: "flex", height: 36, borderRadius: "var(--radius-sm)", overflow: "hidden", marginBottom: 12 }}>
               {(["bg", "surface", "primary", "secondary", "accent", "text"] as const).map((k) => {
-                const sim = simulateCB(hexToRgb(palette[k]), type as "protanopia" | "deuteranopia" | "tritanopia");
+                const sim = simulate(hexToRgb(palette[k]), type as "protanopia" | "deuteranopia" | "tritanopia");
                 return <div key={k} style={{ flex: 1, background: rgbToHex(sim) }} />;
               })}
             </div>

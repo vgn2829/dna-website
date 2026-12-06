@@ -271,3 +271,37 @@ it("hides live Preview by default and restores both existing views when enabled"
   expect(host.querySelector(".palette-compare")).toBeNull();
   expect(moodHexes()).toHaveLength(5);
 });
+
+it("uses local generation for a fresh recipe and retains both theme variants and locks across remount", async () => {
+  await render(<PaletteStudio />);
+  expect(JSON.parse(localStorage.getItem("dna.studio.palette.mood.v1")!).version).toBe(2);
+  const initialPrimary = roleHex("primary");
+  await click(button("Poster"));
+  expect(roleHex("primary")).not.toBe(initialPrimary);
+  await change(host.querySelector<HTMLInputElement>('[aria-label="Edit Accent"]')!, "#123456");
+  expect(host.querySelector('[aria-label="Unlock Accent"]')).not.toBeNull();
+  await click(host.querySelector('[aria-label="Lock Punch swatch"]')!);
+  const locked = moodHexes()[2];
+  await click(button("Generate"));
+  expect(moodHexes()[2]).toBe(locked);
+  const saved = localStorage.getItem("dna.studio.palette.editor.v1");
+  await click(button("Dark"));
+  expect(roleHex("accent")).toBe("#123456");
+  await render(null);
+  studioDrafts.clear();
+  await render(<PaletteStudio />);
+  expect(localStorage.getItem("dna.studio.palette.editor.v1")).toBe(saved);
+  expect(moodHexes()[2]).toBe(locked);
+});
+
+it("imports standalone local recipes and serializes their engine version for subsequent loads", async () => {
+  const recipe = { version: 1, seed: "#156D80", dark: true, harmony: "analogous", mood: "poster",
+    variation: "locked", locks: { accent: "#123456" }, creativeLocks: { 2: "#ABCDEF" } };
+  window.history.replaceState(null, "", "/?palette=" + encodeURIComponent(JSON.stringify(recipe)));
+  await render(<PaletteStudio />);
+  expect(moodHexes()[2]).toBe("#ABCDEF");
+  expect(roleHex("accent")).toBe("#123456");
+  expect(button("Dark").getAttribute("aria-pressed")).toBe("true");
+  expect(JSON.parse(localStorage.getItem("dna.studio.palette.mood.v1")!).version).toBe(2);
+  expect(window.location.search).toBe("");
+});
